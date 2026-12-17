@@ -58,4 +58,25 @@ defmodule ExAirtable.RateLimiter.Request do
       result
     end
   end
+
+  @doc """
+  Tell the request's callback that the request failed without producing a result.
+
+  Only the table synchronization callback understands an error result; other
+  callbacks are left alone so a failed request cannot crash them.
+  """
+  def notify_failure(
+        %__MODULE__{
+          callback: %Job{
+            module: ExAirtable.TableCache,
+            function: :push_paginated_list,
+            arguments: [table_module]
+          }
+        },
+        reason
+      ) do
+    ExAirtable.TableCache.push_paginated_list(table_module, {:error, reason})
+  end
+
+  def notify_failure(_request, _reason), do: :ok
 end

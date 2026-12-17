@@ -8,6 +8,7 @@ defmodule ExAirtable.RateLimiter do
   """
 
   use GenServer
+  require Logger
   alias ExAirtable.RateLimiter.{BaseQueue, Request}
 
   # Requests are HTTP calls that may include a bounded 429 backoff, so allow
@@ -29,7 +30,7 @@ defmodule ExAirtable.RateLimiter do
     base_queue = Map.get(base_queues, base_id)
 
     if can_be_synchronous(base_queue) do
-      Request.run(request)
+      run_synchronously(request)
 
       updated_queues =
         Map.put(base_queues, base_id, %{base_queue | in_progress: base_queue.in_progress + 1})
@@ -59,16 +60,22 @@ defmodule ExAirtable.RateLimiter do
 
     requests_to_run
     |> Enum.map(fn request ->
-      Task.Supervisor.async_nolink(ExAirtable.TaskSupervisor, fn ->
-        Request.run(request)
-      end)
+      task =
+        Task.Supervisor.async_nolink(ExAirtable.TaskSupervisor, fn ->
+          Request.run(request)
+        end)
+
+      {request, task}
     end)
-    |> Enum.each(fn task ->
+    |> Enum.each(fn {request, task} ->
       try do
         Task.await(task, @task_timeout)
       catch
         # A slow or failing request must not take down the rate limiter.
-        :exit, _reason -> :ok
+        :exit, reason ->
+          Logger.error("ExAirtable request failed: #{inspect(reason)}")
+          Request.notify_failure(request, reason)
+          :ok
       end
     end)
 
@@ -110,6 +117,19 @@ defmodule ExAirtable.RateLimiter do
 
   defp can_be_synchronous(base_queue) do
     base_queue.in_progress < base_queue.max_demand
+  end
+
+  # A crashing request must not take down the rate limiter, nor leave a writer
+  # waiting on a notification that will never come.
+  defp run_synchronously(request) do
+    Request.run(request)
+  rescue
+    exception ->
+      Logger.error(
+        "ExAirtable request failed: #{Exception.format(:error, exception, __STACKTRACE__)}"
+      )
+
+      Request.notify_failure(request, exception)
   end
 
   defp schedule(base_queues, base_id) do

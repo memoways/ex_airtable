@@ -15,6 +15,7 @@ defmodule ExAirtable.TableCache do
 
   alias ExAirtable.{Airtable, TableSynchronizer}
   use GenServer
+  require Logger
 
   defstruct table_module: nil, sync_ref: nil, sync_rate: nil, hash: nil, notify: nil
 
@@ -57,10 +58,10 @@ defmodule ExAirtable.TableCache do
      %Airtable.List{
        records:
          Enum.reduce(values, [], fn {id, record}, acc ->
-           if id != "paginated_list" do
-             [record | acc]
-           else
+           if id in ["paginated_list", "sync_error"] do
              acc
+           else
+             [record | acc]
            end
          end)
      }}
@@ -98,8 +99,26 @@ defmodule ExAirtable.TableCache do
   # A failed or unexpected result must never be treated as an empty table
   # (which would wipe the cache). Drop any partial pagination so the next
   # sync starts from a clean slate.
-  def push_paginated_list(table_module, _other) do
-    delete(table_module, %{"id" => "paginated_list"})
+  def push_paginated_list(table_module, other) do
+    Logger.error("ExAirtable sync failed for #{inspect(table_module)}: #{inspect(other)}")
+
+    reason =
+      case other do
+        {:error, reason} -> reason
+        other -> other
+      end
+
+    GenServer.cast(table_module, {:sync_error, reason})
+  end
+
+  @doc """
+  Given an `ExAirtable.Table` module, return the error of the last sync attempt, or `nil` if the last sync succeeded.
+  """
+  def sync_error(table_module) do
+    case retrieve(table_module, "sync_error") do
+      {:ok, reason} -> reason
+      _ -> nil
+    end
   end
 
   @doc """
@@ -179,10 +198,13 @@ defmodule ExAirtable.TableCache do
         %{hash: hash, table_module: table_module} = state
       ) do
     new_hash = generate_hash(records)
+    table = table_for(table_module)
+    had_error = not is_nil(sync_error(table_module))
+
+    # the sync completed, clear any error from a previous attempt
+    :ets.delete(table, "sync_error")
 
     if hash != new_hash do
-      table = table_for(table_module)
-
       # pull records that have been deleted airtable-side
       with {:ok, %Airtable.List{} = list} <- list(table_module) do
         # :-- is much faster starting with Erlang 23, do not worry about speed here.
@@ -193,11 +215,24 @@ defmodule ExAirtable.TableCache do
 
       # update/insert new records
       Enum.each(records, &:ets.insert(table, {&1.id, &1}))
+    end
 
+    # let listeners clear their error state even if the data didn't change
+    if hash != new_hash or had_error do
       notify(state, {:update_all, records})
     end
 
     {:noreply, %{state | hash: new_hash}}
+  end
+
+  def handle_cast({:sync_error, reason}, %{table_module: table_module} = state) do
+    table = table_for(table_module)
+    :ets.delete(table, "paginated_list")
+    :ets.insert(table, {"sync_error", reason})
+
+    notify(state, {:sync_error, reason})
+
+    {:noreply, state}
   end
 
   def handle_cast({:update, list}, %{table_module: table_module} = state) do

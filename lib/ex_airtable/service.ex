@@ -181,10 +181,29 @@ defmodule ExAirtable.Service do
         {:error, :rate_limited}
 
       {:ok, %HTTPoison.Response{} = response} ->
-        {:error, response}
+        {:error, format_response_error(response)}
 
       {:error, %HTTPoison.Error{reason: reason}} ->
         {:error, reason}
+    end
+  end
+
+  # Error reasons are logged and shown in the UI, so turn the response into
+  # plain text: the struct also holds the request, whose headers carry the API
+  # key.
+  defp format_response_error(%HTTPoison.Response{status_code: status, body: body}) do
+    case Jason.decode(body) do
+      {:ok, %{"error" => %{"type" => type, "message" => message}}} ->
+        "HTTP #{status} #{type}: #{message}"
+
+      {:ok, %{"error" => error}} when is_map(error) ->
+        "HTTP #{status}: #{inspect(error)}"
+
+      {:ok, decoded} ->
+        "HTTP #{status}: #{inspect(decoded, limit: :infinity)}"
+
+      {:error, _} ->
+        "HTTP #{status}"
     end
   end
 
